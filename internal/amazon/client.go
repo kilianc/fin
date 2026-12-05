@@ -99,13 +99,53 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, accep
 
 func (c *Client) send(ctx context.Context, method, path string, body []byte, accept, contentType string) ([]byte, error) {
 	var b []byte
-	err := pace.Retry(ctx, func() error {
-		var err error
-		b, err = c.once(ctx, method, path, body, accept, contentType)
-		return err
-	})
-	return b, err
+	for hop := 0; ; hop++ {
+		err := pace.Retry(ctx, func() error {
+			var err error
+			b, err = c.once(ctx, method, path, body, accept, contentType)
+			return err
+		})
+		var to *redirectError
+		if !errors.As(err, &to) || hop == maxRedirects || method != http.MethodGet || !to.here {
+			return b, err
+		}
+		path = to.path
+	}
 }
+
+// maxRedirects is how many pages in a row may send fin on to another.
+const maxRedirects = 3
+
+// redirectError is a page that sent fin to another page that is not the
+// sign-in page. Amazon does this for a Whole Foods order, whose printable
+// page is elsewhere on the site.
+type redirectError struct {
+	from, path string
+	here       bool // path is on the same site
+}
+
+func (e *redirectError) Error() string {
+	return fmt.Sprintf("amazon: %s redirected to %s", pathOnly(e.from), pathOnly(e.path))
+}
+
+// redirected is the error for a redirect: ErrSignIn when Amazon asks the
+// person to sign in or verify who they are (/ap/signin, /ap/cvf, /ap/mfa),
+// or a redirectError. The payments API has no other page to go to, so any
+// redirect from it means the sign-in.
+func redirected(resp *http.Response, path string) error {
+	to, err := resp.Location()
+	if err != nil || resp.Request.Method != http.MethodGet {
+		return ErrSignIn
+	}
+	p := strings.ToLower(to.Path)
+	if strings.Contains(p, "/ap/") || strings.Contains(p, "signin") || strings.Contains(p, "sign-in") {
+		return ErrSignIn
+	}
+	from := resp.Request.URL
+	return &redirectError{from: path, path: to.RequestURI(), here: to.Scheme == from.Scheme && to.Host == from.Host}
+}
+
+func pathOnly(path string) string { return strings.SplitN(path, "?", 2)[0] }
 
 func (c *Client) log(path string, status int) {
 	if c.Log == nil {
@@ -163,7 +203,9 @@ func (c *Client) once(ctx context.Context, method, path string, body []byte, acc
 		return nil, err
 	}
 	switch {
-	case resp.StatusCode == 401 || resp.StatusCode == 403 || (resp.StatusCode >= 300 && resp.StatusCode < 400):
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return nil, redirected(resp, path)
+	case resp.StatusCode == 401 || resp.StatusCode == 403:
 		return nil, ErrSignIn
 	case resp.StatusCode == 404:
 		return nil, fmt.Errorf("amazon: %s: not found", path)

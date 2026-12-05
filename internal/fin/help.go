@@ -416,7 +416,8 @@ up with bank transactions. In fin sql:
                    gift_card, paid, refund_total, card_last4
   amazon_items     order_id, line, asin, title, quantity, unit_price, seller,
                    cost (its price plus its share of shipping, discounts
-                   and tax, so an order's items add up to it exactly)
+                   and tax, so an order's items add up to it exactly; for
+                   Whole Foods orders, its share of fees and the tip too)
   amazon_matches   each payment's match: exact, ambiguous, unmatched, or
                    no_bank_charge (gift cards), with the transaction_id
 

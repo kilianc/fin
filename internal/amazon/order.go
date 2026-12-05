@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 
 // ParserVersion changes whenever ParseOrder reads pages differently, so a
 // sync can re-parse the pages it kept.
-const ParserVersion = 1
+const ParserVersion = 2
 
 // Order is one Amazon order as its order page shows it.
 type Order struct {
@@ -74,6 +75,9 @@ func ParseOrder(page []byte) (*Order, error) {
 	if err != nil {
 		return nil, fmt.Errorf("amazon: order page: %w", err)
 	}
+	if findFirst(doc, func(n *html.Node) bool { return attr(n, "id") == groceryItems }) != nil {
+		return parseGrocery(doc)
+	}
 	comps := map[string][]*html.Node{}
 	type named struct {
 		name string
@@ -124,27 +128,8 @@ func ParseOrder(page []byte) (*Order, error) {
 		}
 		o.Summary[strings.TrimSpace(m[1])] = v
 	}
-	for label, v := range o.Summary {
-		l := strings.ToLower(label)
-		switch {
-		case strings.HasPrefix(l, "item(s) subtotal"):
-			o.Subtotal = v
-		case strings.HasPrefix(l, "shipping & handling"):
-			o.Shipping = v
-		case strings.HasPrefix(l, "estimated tax"), l == "tax":
-			o.Tax = v
-		case strings.HasPrefix(l, "grand total"):
-			o.Total = v
-		case strings.HasPrefix(l, "total before tax"):
-		case strings.Contains(l, "gift card") || strings.Contains(l, "points"):
-			o.GiftCard += -v
-		case v < 0:
-			o.Discounts += v
-		}
-	}
-	if m := regexp.MustCompile(`Refund Total\s*([+-]?\$[0-9][0-9,]*(?:\.[0-9]{1,2})?)`).FindStringSubmatch(text(doc)); m != nil {
-		o.RefundTotal, _ = money.Parse(m[1])
-	}
+	o.readSummary()
+	o.RefundTotal = refundTotal(doc)
 
 	// purchasedItems wraps a shipment, which can hold several items. Each
 	// item starts at its own left grid (image and quantity), followed by its
@@ -217,18 +202,51 @@ func ParseOrder(page []byte) (*Order, error) {
 		}
 		o.Items = append(o.Items, it)
 	}
-	o.Paid = o.Total + o.GiftCard
-	cost(o)
-	return o, nil
-}
-
-// cost spreads Paid across the items in proportion to their prices, so the
-// items' costs add up to Paid exactly.
-func cost(o *Order) {
 	lines := make([]money.Cents, len(o.Items))
 	for i, it := range o.Items {
 		lines[i] = it.UnitPrice * money.Cents(it.Quantity)
 	}
+	cost(o, lines)
+	return o, nil
+}
+
+// readSummary sets the order's totals from the lines of its summary.
+func (o *Order) readSummary() {
+	for label, v := range o.Summary {
+		l := strings.ToLower(label)
+		switch {
+		case strings.HasPrefix(l, "item(s) subtotal"):
+			o.Subtotal = v
+		case strings.HasPrefix(l, "shipping & handling"), strings.HasPrefix(l, "delivery fee"), strings.HasPrefix(l, "pickup fee"):
+			o.Shipping += v
+		case strings.HasPrefix(l, "estimated tax"), l == "tax":
+			o.Tax = v
+		case strings.HasPrefix(l, "grand total"):
+			o.Total = v
+		case strings.HasPrefix(l, "total before tax"):
+		case strings.Contains(l, "gift card") || strings.Contains(l, "points"):
+			o.GiftCard += -v
+		case v < 0:
+			o.Discounts += v
+		}
+	}
+	o.Paid = o.Total + o.GiftCard
+}
+
+var refundPattern = regexp.MustCompile(`Refund Total\s*([+-]?\$[0-9][0-9,]*(?:\.[0-9]{1,2})?)`)
+
+func refundTotal(doc *html.Node) money.Cents {
+	m := refundPattern.FindStringSubmatch(text(doc))
+	if m == nil {
+		return 0
+	}
+	v, _ := money.Parse(m[1])
+	return v
+}
+
+// cost spreads Paid across the items in proportion to what each line came
+// to, so the items' costs add up to Paid exactly.
+func cost(o *Order, lines []money.Cents) {
 	for i, c := range money.Spread(o.Paid, lines) {
 		o.Items[i].Cost = c
 	}
@@ -271,11 +289,11 @@ func text(n *html.Node) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
-func findAll(n *html.Node, tag string) []*html.Node {
+func findAll(n *html.Node, tags ...string) []*html.Node {
 	var out []*html.Node
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && n.Data == tag {
+		if n.Type == html.ElementNode && slices.Contains(tags, n.Data) {
 			out = append(out, n)
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {

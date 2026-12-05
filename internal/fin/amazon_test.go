@@ -290,6 +290,39 @@ func TestAmazonSyncOrderReadsJustThatOrder(t *testing.T) {
 	}
 }
 
+// A grocery order's page is elsewhere on the site. Being sent there must not
+// stop the orders after it, or look like an expired sign-in.
+func TestAmazonReadsGroceryOrders(t *testing.T) {
+	ta, srv := amazonApp(t)
+	const grocery = "114-0000009-0000009" // read before multiOrder: newest first
+	page, err := os.ReadFile("../amazon/testdata/order-grocery.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Orders[grocery] = page
+	srv.Moved = map[string]string{grocery: amazontest.GroceryPage + "?orderID=" + grocery}
+	srv.Rows = append(srv.Rows,
+		amazontest.Payment("-$7.00", "Nov 4, 2026", grocery, "Visa", "Amazon Tips", "Charged"),
+		amazontest.Payment("-$19.00", "Nov 3, 2026", grocery, "Visa", "Amazon.com", "Charged"))
+
+	code, body := ta.run(t, "amazon", "login", "pat", "--json")
+	if code != exitOK {
+		t.Fatalf("login exit %d: %s", code, ta.stderr)
+	}
+	if sync := body["sync"].(map[string]any); sync["orders_read"] != 2.0 || sync["orders_unreadable"] != 0.0 || sync["orders_failed"] != 0.0 {
+		t.Errorf("sync = %v", sync)
+	}
+	_, body = ta.run(t, "amazon", "--json")
+	if acct := body["accounts"].([]any)[0].(map[string]any); acct["status"] != "ok" || acct["items"] != 6.0 {
+		t.Errorf("account = %v", acct)
+	}
+	// The items add up to the order's payments, the tip included.
+	_, body = ta.run(t, "sql", "--json", "select sum(cost) as cost from retailer_items where order_id = '"+grocery+"'")
+	if row := body["rows"].([]any)[0].(map[string]any); row["cost"] != 26.0 {
+		t.Errorf("grocery items = %v", row)
+	}
+}
+
 func TestAmazonLoginRateLimitStartsTheCooldown(t *testing.T) {
 	ta, srv := amazonApp(t)
 	srv.Limited = 100
