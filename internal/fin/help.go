@@ -406,7 +406,12 @@ the next sync after that goes on where it stopped.
 Categories are Plaid's (FOOD_AND_DRINK, HOME_IMPROVEMENT, …) so they total
 up with bank transactions. In fin sql:
 
-  amazon_payments  each charge or refund, with its order IDs
+  amazon_payments  each charge or refund once, with its order IDs; a view
+  amazon_payment_rows      every row Amazon listed, kept as it was, plus page
+                   (api or classic: Amazon has two payments pages) and
+                   removed_at (set when that page stops listing a row)
+  amazon_payment_overlaps  classic_key, api_key: rows of the two pages that
+                   are one payment; amazon_payments keeps the api one
   amazon_orders    order totals: items_subtotal, shipping, discounts, tax,
                    gift_card, paid, refund_total, card_last4
   amazon_items     order_id, line, asin, title, quantity, unit_price, seller,

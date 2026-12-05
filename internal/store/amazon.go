@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -25,8 +26,11 @@ const amazonItemSource = `select 'amazon' as retailer, o.account, i.order_id || 
 		where m.match = 'exact' and m.amount > 0 and list_contains(m.order_ids, i.order_id)) as transaction_id
 from amazon_items i join amazon_orders o using (order_id)`
 
-var amazonSchema = `
-create table if not exists amazon_payments (
+const amazonTables = `
+-- Every row of either of Amazon's payments pages, as that page gave it. A row
+-- a later full read of its page no longer lists gets a removed_at instead of
+-- being deleted; it clears if the row comes back.
+create table if not exists amazon_payment_rows (
 	payment_key       varchar primary key,
 	account           varchar not null,
 	date              date not null,
@@ -36,7 +40,9 @@ create table if not exists amazon_payments (
 	descriptor        varchar,
 	status            varchar,
 	order_ids         varchar[] not null,
-	raw               json
+	raw               json,
+	page              varchar not null, -- api or classic
+	removed_at        timestamptz
 );
 create table if not exists amazon_orders (
 	order_id       varchar primary key,
@@ -75,6 +81,43 @@ create table if not exists amazon_items (
 	cost          decimal(18, 4) not null,
 	primary key (order_id, line)
 );
+`
+
+// amazonViews resolves Amazon's two payments pages when reading. When Amazon
+// moves an account from the classic page to the API, both list the same
+// charges, worded differently and sometimes a day apart. amazon_payment_overlaps
+// pairs those rows one to one: within an order's rows of the same amount, with
+// no more than four days from one to the next, the first classic row is the
+// first API row, the second the second, and so on, so an order's real
+// same-amount charges each keep a row. amazon_payments is every payment once:
+// the API's row of each pair, and the rows only one page lists.
+var amazonViews = `
+create or replace view amazon_payment_overlaps as
+with listed as (
+	select payment_key, account, page, date, amount, list_sort(order_ids) as orders
+	from amazon_payment_rows where removed_at is null
+),
+gaps as (
+	select *, date - lag(date) over (partition by account, orders, amount order by date, payment_key) as gap
+	from listed
+),
+runs as (
+	select *, count(*) filter (where gap > 4) over (partition by account, orders, amount order by date, payment_key) as run
+	from gaps
+),
+numbered as (
+	select *, row_number() over (partition by account, orders, amount, run, page order by date, payment_key) as n
+	from runs
+)
+select c.payment_key as classic_key, a.payment_key as api_key, account, orders as order_ids, amount,
+	c.date as classic_date, a.date as api_date
+from (select * from numbered where page = 'classic') c
+join (select * from numbered where page = 'api') a using (account, orders, amount, run, n);
+
+create or replace view amazon_payments as
+select * exclude (removed_at) from amazon_payment_rows
+where removed_at is null and payment_key not in (select classic_key from amazon_payment_overlaps);
+
 ` + "create or replace view amazon_matches as " + retailerMatches(`
 	select p.payment_key, p.account, p.date, p.amount, p.payment_method, p.descriptor, p.status, p.order_ids,
 		(select first(o.card_last4) from amazon_orders o where list_contains(p.order_ids, o.order_id)) as card_last4,
@@ -82,9 +125,42 @@ create table if not exists amazon_items (
 		4 as days
 	from amazon_payments p`, "payment_key", "amazon|amzn|audible|kindle|prime video")
 
-// AmazonPaymentKeys returns the keys of the payments stored for account.
+// migrateAmazonPayments moves a store whose amazon_payments is a table, from
+// before it became a view, into amazon_payment_rows. Nothing is dropped until
+// the copy is in.
+func migrateAmazonPayments(ctx context.Context, db *sql.DB) error {
+	var kind string
+	err := db.QueryRowContext(ctx, `select table_type from information_schema.tables where table_name = 'amazon_payments'`).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || kind != "BASE TABLE" {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		amazonTables,
+		`insert into amazon_payment_rows
+			select payment_key, account, date, amount, iso_currency_code, payment_method, descriptor, status, order_ids, raw,
+				case when raw->>'$.page' = 'classic' then 'classic' else 'api' end, null
+			from amazon_payments
+			on conflict do nothing`,
+		`drop table amazon_payments`,
+	} {
+		if _, err := tx.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("store: move amazon payments to amazon_payment_rows: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// AmazonPaymentKeys returns the keys of every payment row stored for account.
 func (s *Store) AmazonPaymentKeys(ctx context.Context, account string) (map[string]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `select payment_key from amazon_payments where account = ?`, account)
+	rows, err := s.db.QueryContext(ctx, `select payment_key from amazon_payment_rows where account = ?`, account)
 	if err != nil {
 		return nil, err
 	}
@@ -107,14 +183,14 @@ func (s *Store) ApplyAmazonPayments(ctx context.Context, account, profile string
 		return err
 	}
 	defer tx.Rollback()
-	stmt, err := tx.PrepareContext(ctx, `insert or replace into amazon_payments values (?, ?, ?::date, ?, ?, ?, ?, ?, ?::varchar[], ?::json)`)
+	stmt, err := tx.PrepareContext(ctx, `insert or replace into amazon_payment_rows values (?, ?, ?::date, ?, ?, ?, ?, ?, ?::varchar[], ?::json, ?, null)`)
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
 	for _, p := range payments {
 		if _, err := stmt.ExecContext(ctx, p.Key, account, p.Date, p.Amount.String(), p.Currency, p.Method,
-			p.Descriptor, p.Status, p.OrderIDs, string(p.Raw)); err != nil {
+			p.Descriptor, p.Status, p.OrderIDs, string(p.Raw), p.Page); err != nil {
 			return fmt.Errorf("store: amazon payment: %w", err)
 		}
 	}
@@ -125,8 +201,9 @@ func (s *Store) ApplyAmazonPayments(ctx context.Context, account, profile string
 }
 
 // PruneAmazonPayments records that a read went back to since without gaps,
-// and deletes the account's payments it did not see.
-func (s *Store) PruneAmazonPayments(ctx context.Context, account, since string, keep map[string]bool) error {
+// and marks removed the account's rows it did not see. It leaves the other
+// page's rows alone: each page lists charges the other does not.
+func (s *Store) PruneAmazonPayments(ctx context.Context, account, page, since string, keep map[string]bool, at time.Time) error {
 	keys := make([]string, 0, len(keep))
 	for k := range keep {
 		keys = append(keys, k)
@@ -136,7 +213,8 @@ func (s *Store) PruneAmazonPayments(ctx context.Context, account, since string, 
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `delete from amazon_payments where account = ? and not list_contains(?::varchar[], payment_key)`, account, keys); err != nil {
+	if _, err := tx.ExecContext(ctx, `update amazon_payment_rows set removed_at = ?
+		where account = ? and page = ? and removed_at is null and not list_contains(?::varchar[], payment_key)`, at, account, page, keys); err != nil {
 		return err
 	}
 	if err := setCompleteSince(ctx, tx, amazonRetailer, account, since); err != nil {
@@ -349,7 +427,7 @@ func (s *Store) DeleteAmazonAccount(ctx context.Context, account string) error {
 		`delete from amazon_items where order_id in (select order_id from amazon_orders where account = ?)`,
 		`delete from amazon_order_pages where order_id in (select order_id from amazon_orders where account = ?)`,
 		`delete from amazon_orders where account = ?`,
-		`delete from amazon_payments where account = ?`,
+		`delete from amazon_payment_rows where account = ?`,
 	} {
 		if _, err := tx.ExecContext(ctx, q, account); err != nil {
 			return err

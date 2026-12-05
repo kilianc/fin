@@ -112,10 +112,13 @@ func (a *App) syncAmazon(ctx context.Context, s *store.Store, st *state.State, a
 	full = full || history
 
 	// Each page is saved as it arrives, so a sync cut short by Amazon keeps
-	// what it read; a full re-read prunes rows Amazon no longer lists only
-	// once it reaches the end.
+	// what it read; a full re-read marks rows Amazon no longer lists removed
+	// only once it reaches the end. An account Amazon just moved to its other
+	// payments page has no known rows there, so an ordinary sync reads that
+	// page back to the epoch too, and removes nothing.
 	progress.step(0, "")
 	seen := map[string]bool{}
+	source := "" // the payments page Amazon gave this account
 	fresh := []string{}
 	added := 0
 	var saveErr error
@@ -123,6 +126,7 @@ func (a *App) syncAmazon(ctx context.Context, s *store.Store, st *state.State, a
 		// The list is newest first: past the epoch, nothing more is needed.
 		page, past := []amazon.Payment{}, false
 		for _, p := range all {
+			source = p.Page
 			if p.Date < epoch {
 				past = true
 				continue
@@ -167,7 +171,7 @@ func (a *App) syncAmazon(ctx context.Context, s *store.Store, st *state.State, a
 			return nil, storeErr(err)
 		}
 	case full:
-		if err := s.PruneAmazonPayments(ctx, acct.Name, epoch, seen); err != nil {
+		if err := s.PruneAmazonPayments(ctx, acct.Name, source, epoch, seen, now); err != nil {
 			return nil, storeErr(err)
 		}
 	}
