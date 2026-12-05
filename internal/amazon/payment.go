@@ -30,8 +30,16 @@ type Payment struct {
 	Descriptor string // the statement descriptor, such as "AMZN Mktp US"
 	Status     string // such as "Charged" or "Refunded"
 	OrderIDs   []string
+	Page       string // which of Amazon's payments pages listed it: PageAPI or PageClassic
 	Raw        json.RawMessage
 }
+
+// Amazon's two payments pages. They word and date the same charge
+// differently, so a row's Key only identifies it among its own page's rows.
+const (
+	PageAPI     = "api"
+	PageClassic = "classic"
+)
 
 // GiftCard reports whether the payment never reached a bank or card account.
 func (p Payment) GiftCard() bool {
@@ -93,6 +101,7 @@ func parsePayments(account string, rows []json.RawMessage, seen map[string]int) 
 			Descriptor: strings.TrimSpace(r.StatementDescriptor),
 			Status:     strings.TrimSpace(r.StatusInfo.Label),
 			OrderIDs:   []string{},
+			Page:       PageAPI,
 			Raw:        raw,
 		}
 		for _, o := range r.OrderData {

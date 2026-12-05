@@ -154,7 +154,7 @@ func classicRow(account string, n *html.Node, date, status string, seen map[stri
 	if date == "" {
 		return Payment{}, errors.New("amazon: a payment on the payments page has no date")
 	}
-	p := Payment{Date: date, Currency: "USD", Status: status, OrderIDs: []string{}}
+	p := Payment{Date: date, Currency: "USD", Status: status, OrderIDs: []string{}, Page: PageClassic}
 	var amount string
 	var lines []string
 	for _, span := range findAll(n, "span") {
@@ -188,7 +188,7 @@ func classicRow(account string, n *html.Node, date, status string, seen map[stri
 	}
 	// Amazon shows a charge as -$x; fin, like Plaid, counts money out as positive.
 	p.Amount = -cents
-	p.Raw, _ = json.Marshal(map[string]any{"page": "classic", "date": date, "amount": amount, "method": p.Method,
+	p.Raw, _ = json.Marshal(map[string]any{"page": PageClassic, "date": date, "amount": amount, "method": p.Method,
 		"descriptor": p.Descriptor, "status": status, "orders": p.OrderIDs})
 	fields := strings.Join([]string{account, p.Date, p.Amount.String(), p.Method, p.Descriptor, p.Status, strings.Join(p.OrderIDs, ",")}, "\x00")
 	k := seen[fields]

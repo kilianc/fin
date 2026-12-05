@@ -144,7 +144,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		s.Close()
 		return nil, err
 	}
-	if _, err := s.db.ExecContext(ctx, schema+investmentsSchema+investmentsViews+retailerSchema+amazonSchema+costcoSchema+retailerItemsView()); err != nil {
+	if err := migrateAmazonPayments(ctx, s.db); err != nil {
+		s.Close()
+		return nil, err
+	}
+	if _, err := s.db.ExecContext(ctx, schema+investmentsSchema+investmentsViews+retailerSchema+amazonTables+amazonViews+costcoSchema+retailerItemsView()); err != nil {
 		s.Close()
 		return nil, fmt.Errorf("store: create schema: %w", err)
 	}

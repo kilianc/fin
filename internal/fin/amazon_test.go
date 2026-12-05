@@ -2,6 +2,7 @@ package fin
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -308,4 +309,39 @@ func TestAmazonLoginRateLimitStartsTheCooldown(t *testing.T) {
 	if e := ta.stderrJSON(t); code != exitError || e["code"] != "AMAZON_RATE_LIMITED" || after != before {
 		t.Errorf("login again skipped the cooldown: exit=%d error=%v requests %d→%d", code, e, before, after)
 	}
+}
+
+func TestAmazonMovedToTheNewerPaymentsPage(t *testing.T) {
+	ta, srv := amazonApp(t)
+	newer := srv.Rows
+	if code, _ := ta.run(t, "epoch", "2026-08-01", "--json"); code != exitOK {
+		t.Fatalf("fin epoch: exit %d: %s", code, ta.stderr)
+	}
+	// The older page words the same payments its own way, and dates one a day earlier.
+	srv.Classic = true
+	srv.Rows = []json.RawMessage{
+		amazontest.Payment("-$51.99", "Sep 1, 2026", multiOrder, "American Express ****0001", "AMZN Mktp US", "Charged"),
+		amazontest.Payment("-$9.99", "Aug 2, 2026", "D01-0000003-0000003", "Visa ****0002", "Kindle", "Charged"),
+	}
+	if code, _ := ta.run(t, "amazon", "login", "pat", "--json"); code != exitOK {
+		t.Fatalf("login exit %d: %s", code, ta.stderr)
+	}
+	srv.Classic, srv.Rows = false, newer
+	check := func(when string, args ...string) {
+		t.Helper()
+		if code, _ := ta.run(t, args...); code != exitOK {
+			t.Fatalf("%s: exit %d: %s", when, code, ta.stderr)
+		}
+		_, body := ta.run(t, "amazon", "--json")
+		acct := body["accounts"].([]any)[0].(map[string]any)
+		if acct["payments"] != 3.0 || acct["matched_payments"] != 1.0 || acct["ambiguous_payments"] != 0.0 {
+			t.Errorf("%s: %v; want each payment once", when, acct)
+		}
+		_, body = ta.run(t, "sql", "--json", "select page, count(*) as n from amazon_payment_rows where removed_at is null group by 1 order by 1")
+		if got, want := fmt.Sprint(body["rows"]), "[map[n:3 page:api] map[n:2 page:classic]]"; got != want {
+			t.Errorf("%s: rows kept = %s, want %s", when, got, want)
+		}
+	}
+	check("an ordinary sync", "sync", "--json")
+	check("a full one", "amazon", "sync", "--full", "--json")
 }

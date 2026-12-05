@@ -20,7 +20,7 @@ func amazonTx(id, date string, amount float64) plaid.Transaction {
 
 func payment(key, date string, amount money.Cents, method string, orders ...string) amazon.Payment {
 	return amazon.Payment{Key: key, Date: date, Amount: amount, Currency: "USD", Method: method, Descriptor: "AMZN Mktp US",
-		Status: "Charged", OrderIDs: orders, Raw: json.RawMessage(`{}`)}
+		Status: "Charged", OrderIDs: orders, Page: amazon.PageAPI, Raw: json.RawMessage(`{}`)}
 }
 
 func queryRows(t *testing.T, s *Store, q string) [][]any {
@@ -61,11 +61,14 @@ func TestAmazonMatchesAndCategories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.PruneAmazonPayments(ctx, "pat", "2026-01-01", map[string]bool{"p-x": true}); err != nil {
+	if err := s.PruneAmazonPayments(ctx, "pat", amazon.PageAPI, "2026-01-01", map[string]bool{"p-x": true}, syncedAt); err != nil {
 		t.Fatal(err)
 	}
 	if rows := queryRows(t, s, `select count(*) from amazon_payments`); rows[0][0] != int64(0) {
 		t.Fatalf("prune kept %v rows", rows[0][0])
+	}
+	if n := count(t, s, `select count(*) from amazon_payment_rows where removed_at is not null`); n != len(payments) {
+		t.Fatalf("prune kept %d raw rows marked removed, want all %d", n, len(payments))
 	}
 	if err := s.ApplyAmazonPayments(ctx, "pat", "Default", payments, syncedAt); err != nil {
 		t.Fatal(err)
@@ -74,7 +77,7 @@ func TestAmazonMatchesAndCategories(t *testing.T) {
 	for _, p := range payments {
 		keep[p.Key] = true
 	}
-	if err := s.PruneAmazonPayments(ctx, "pat", "2026-01-01", keep); err != nil {
+	if err := s.PruneAmazonPayments(ctx, "pat", amazon.PageAPI, "2026-01-01", keep, syncedAt); err != nil {
 		t.Fatal(err)
 	}
 
@@ -185,8 +188,156 @@ func TestAmazonMatchesAndCategories(t *testing.T) {
 	if err := s.DeleteAmazonAccount(ctx, "pat"); err != nil {
 		t.Fatal(err)
 	}
-	if rows := queryRows(t, s, `select (select count(*) from amazon_payments) + (select count(*) from amazon_items) + (select count(*) from amazon_orders) +
+	if rows := queryRows(t, s, `select (select count(*) from amazon_payment_rows) + (select count(*) from amazon_items) + (select count(*) from amazon_orders) +
 		(select count(*) from item_categories) + (select count(*) from retailer_accounts)`); rows[0][0] != int64(0) {
 		t.Errorf("rows left after delete = %v", rows[0][0])
+	}
+}
+
+// classic is a payment as Amazon's older payments page words it.
+func classic(key, date string, amount money.Cents, orders ...string) amazon.Payment {
+	p := payment(key, date, amount, "American Express ****0001", orders...)
+	p.Status, p.Page, p.Raw = "Completed", amazon.PageClassic, json.RawMessage(`{"page":"classic"}`)
+	return p
+}
+
+// matchesByKey reads amazon_matches as payment_key -> "match transaction_id".
+func matchesByKey(t *testing.T, s *Store) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, r := range queryRows(t, s, `select payment_key, match || coalesce(' ' || transaction_id, '') from amazon_matches`) {
+		out[r[0].(string)] = r[1].(string)
+	}
+	return out
+}
+
+func TestAmazonPaymentsFromBothPagesCountOnce(t *testing.T) {
+	ctx := context.Background()
+	s, _ := openTemp(t)
+	if err := s.Apply(ctx, ItemSync{ItemID: "item-amex", Item: "amex", Cursor: "c", SyncedAt: syncedAt,
+		Accounts: []plaid.Account{{AccountID: "amex", Name: "Platinum", Type: "credit"}},
+		Upserts: []plaid.Transaction{
+			amazonTx("b-day", "2026-10-18", 21.50),
+			amazonTx("b-ship-1", "2026-09-01", 30),
+			amazonTx("b-ship-2", "2026-09-20", 30),
+			amazonTx("b-refund", "2026-07-26", -16.40),
+			amazonTx("b-new", "2026-11-02", 12),
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	day, ships, close, thrice, refunded, late := "111-0000001-0000001", "111-0000002-0000002", "111-0000003-0000003",
+		"111-0000004-0000004", "111-0000005-0000005", "111-0000006-0000006"
+	api := []amazon.Payment{
+		payment("a-day", "2026-10-18", 2150, "Platinum Card®", day),
+		// Two real charges of one amount on one order, weeks apart.
+		payment("a-ship-1", "2026-09-01", 3000, "Platinum Card®", ships),
+		payment("a-ship-2", "2026-09-20", 3000, "Platinum Card®", ships),
+		// Two more, on days that overlap once the pages date them differently.
+		payment("a-close-1", "2026-06-02", 500, "Platinum Card®", close),
+		payment("a-close-2", "2026-06-03", 500, "Platinum Card®", close),
+		// Three on the same day.
+		payment("a-thrice-1", "2026-03-08", -4400, "Platinum Card®", thrice),
+		payment("a-thrice-2", "2026-03-08", -4400, "Platinum Card®", thrice),
+		payment("a-thrice-3", "2026-03-08", -4400, "Platinum Card®", thrice),
+		// A charge made after Amazon moved the account.
+		payment("a-new", "2026-11-02", 1200, "Platinum Card®", late),
+	}
+	old := []amazon.Payment{
+		classic("c-day", "2026-10-17", 2150, day),
+		classic("c-ship-1", "2026-09-01", 3000, ships),
+		classic("c-ship-2", "2026-09-19", 3000, ships),
+		classic("c-close-1", "2026-06-01", 500, close),
+		classic("c-close-2", "2026-06-02", 500, close),
+		classic("c-thrice-1", "2026-03-07", -4400, thrice),
+		classic("c-thrice-2", "2026-03-07", -4400, thrice),
+		classic("c-thrice-3", "2026-03-07", -4400, thrice),
+		// A refund only the classic page lists.
+		classic("c-refund", "2026-07-26", -1640, refunded),
+	}
+	if err := s.ApplyAmazonPayments(ctx, "pen", "Default", old, syncedAt); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `select count(*) from amazon_payments`); n != len(old) {
+		t.Errorf("payments from the classic page alone = %d, want %d", n, len(old))
+	}
+	// Another account's payment for the same order and amount is its own.
+	if err := s.ApplyAmazonPayments(ctx, "pat", "Default", []amazon.Payment{classic("c-pat", "2026-10-17", 9900, day)}, syncedAt); err != nil {
+		t.Fatal(err)
+	}
+	other := payment("a-day-99", "2026-10-18", 9900, "Visa", day)
+	if err := s.ApplyAmazonPayments(ctx, "pen", "Default", append(api, other), syncedAt); err != nil {
+		t.Fatal(err)
+	}
+
+	want := map[string]string{
+		"a-day": "exact b-day", "a-ship-1": "exact b-ship-1", "a-ship-2": "exact b-ship-2",
+		"a-close-1": "unmatched", "a-close-2": "unmatched",
+		"a-thrice-1": "unmatched", "a-thrice-2": "unmatched", "a-thrice-3": "unmatched",
+		"a-new": "exact b-new", "c-refund": "exact b-refund",
+		"a-day-99": "unmatched", "c-pat": "unmatched",
+	}
+	same(t, "matches", matchesByKey(t, s), want)
+	if n := count(t, s, `select count(*) from amazon_payment_rows`); n != len(old)+len(api)+2 {
+		t.Errorf("raw rows = %d, want every one of %d", n, len(old)+len(api)+2)
+	}
+	if n := count(t, s, `select count(*) from amazon_payment_overlaps where classic_key = 'c-ship-2' and api_key = 'a-ship-2'
+		or classic_key = 'c-close-2' and api_key = 'a-close-2'`); n != 2 {
+		t.Errorf("same-amount charges not paired in date order")
+	}
+	if sums, err := s.AmazonSummaries(ctx); err != nil || sums["pen"].Payments != 11 || sums["pen"].Matched != 5 || sums["pen"].Ambiguous != 0 {
+		t.Errorf("summary = %+v, %v", sums["pen"], err)
+	}
+
+	// A full read of the API removes only what the API stopped listing, and
+	// keeps even that row.
+	keep := map[string]bool{other.Key: true}
+	for _, p := range api[:len(api)-1] {
+		keep[p.Key] = true
+	}
+	if err := s.PruneAmazonPayments(ctx, "pen", amazon.PageAPI, "2026-01-01", keep, syncedAt); err != nil {
+		t.Fatal(err)
+	}
+	delete(want, "a-new")
+	same(t, "after a full read without a-new", matchesByKey(t, s), want)
+	if n := count(t, s, `select count(*) from amazon_payment_rows`); n != len(old)+len(api)+2 {
+		t.Errorf("raw rows after a full read = %d, want every one of %d", n, len(old)+len(api)+2)
+	}
+	if err := s.ApplyAmazonPayments(ctx, "pen", "Default", api, syncedAt); err != nil {
+		t.Fatal(err)
+	}
+	want["a-new"] = "exact b-new"
+	same(t, "after a-new came back", matchesByKey(t, s), want)
+}
+
+func TestAmazonPaymentsTableMovesToRawRows(t *testing.T) {
+	ctx := context.Background()
+	s, path := openTemp(t)
+	// A store from before amazon_payments was a view.
+	if _, err := s.db.ExecContext(ctx, `
+		drop view amazon_payments;
+		drop view amazon_payment_overlaps;
+		drop table amazon_payment_rows;
+		create table amazon_payments (
+			payment_key varchar primary key, account varchar not null, date date not null, amount decimal(18, 4) not null,
+			iso_currency_code varchar, payment_method varchar, descriptor varchar, status varchar, order_ids varchar[] not null, raw json);
+		insert into amazon_payments values
+			('c', 'pen', '2026-10-17', 21.50, 'USD', 'American Express ****0001', 'AMZN Mktp US', 'In Progress', ['114-1'], '{"page":"classic"}'),
+			('a', 'pen', '2026-10-18', 21.50, 'USD', 'Platinum Card®', 'AMZN Mktp US', 'Charged', ['114-1'], '{"formattedDate":"Oct 18, 2026"}'),
+			('null', 'pen', '2026-10-01', 1, 'USD', 'Visa', '', 'Charged', ['114-2'], null);`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // the second open finds the view and has nothing to move
+		s.Close()
+		var err error
+		if s, err = Open(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		got := map[string]string{}
+		for _, r := range queryRows(t, s, `select payment_key, page from amazon_payment_rows`) {
+			got[r[0].(string)] = r[1].(string)
+		}
+		same(t, "raw rows", got, map[string]string{"c": "classic", "a": "api", "null": "api"})
+		same(t, "payments", matchesByKey(t, s), map[string]string{"a": "unmatched", "null": "unmatched"})
 	}
 }
