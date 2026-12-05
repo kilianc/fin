@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
@@ -126,6 +127,25 @@ func TestQueryIsReadOnlyAndLocal(t *testing.T) {
 		if _, err := ro.Query(ctx, q); err == nil {
 			t.Errorf("%s: want an error", q)
 		}
+	}
+}
+
+func TestNewStoreOpensInDuckDB15(t *testing.T) {
+	s, path := openTemp(t)
+	if err := s.Apply(context.Background(), delta("c1", []plaid.Transaction{tx("a", "2026-01-02", 4.25)})); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	file, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A DuckDB file starts with a checksum, "DUCK", and its storage version.
+	if magic := string(file[8:12]); magic != "DUCK" {
+		t.Fatalf("not a DuckDB file: %q", magic)
+	}
+	if v := binary.LittleEndian.Uint64(file[12:20]); v < 64 || v > 68 {
+		t.Errorf("storage version %d; DuckDB 1.5 opens 64 to 68", v)
 	}
 }
 
