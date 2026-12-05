@@ -1,12 +1,14 @@
 package amazon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -48,6 +50,44 @@ func TestParseOrderReadsItemsAndCostsExactly(t *testing.T) {
 	}
 	if a.Cost+b.Cost+c.Cost != o.Paid {
 		t.Errorf("items do not add up to %d", o.Paid)
+	}
+}
+
+func TestParseOrderReadsGroceries(t *testing.T) {
+	page, err := os.ReadFile("testdata/order-grocery.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := ParseOrder(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ID != "114-0000009-0000009" || o.Date != "2026-11-03" || o.CardLast4 != "4242" {
+		t.Errorf("order = %s %s card %s", o.ID, o.Date, o.CardLast4)
+	}
+	// The delivery fee charged, not the one struck out.
+	want := struct{ sub, ship, disc, tax, total, paid money.Cents }{985, 995, -200, 45, 2600, 2600}
+	got := struct{ sub, ship, disc, tax, total, paid money.Cents }{o.Subtotal, o.Shipping, o.Discounts, o.Tax, o.Total, o.Paid}
+	if got != want || o.Summary["Driver tip"] != 700 || o.Summary["Bag Fee"] != 75 {
+		t.Errorf("summary = %+v, want %+v; %v", got, want, o.Summary)
+	}
+	// Sold by weight, by count, and by count but priced by weight: the cost
+	// is 26.00, tip and fees included, split 3.13 : 4.47 : 2.25.
+	items := []Item{
+		{Line: 1, ASIN: "B000000011", Title: "Organic Apple", Quantity: 1, UnitPrice: 313, Seller: "Whole Foods Market", Cost: 826},
+		{Line: 2, ASIN: "B000000012", Title: "Lemon & Lime, 1 Each", Quantity: 3, UnitPrice: 149, Seller: "Whole Foods Market", Cost: 1180},
+		{Line: 3, ASIN: "B000000013", Title: "Tomato On-The-Vine", Quantity: 2, UnitPrice: 113, Seller: "Whole Foods Market", Cost: 594},
+	}
+	if !slices.Equal(o.Items, items) {
+		t.Errorf("items = %+v\nwant    %+v", o.Items, items)
+	}
+
+	// A page missing something it needs is kept unread, never half read.
+	for _, gone := range []string{"Grand Total:", "Ordered November 3, 2026", `id="order-summary"`, ">$4.47<", "B000000012-item-total-price", "-item-grid-row"} {
+		broken := bytes.ReplaceAll(page, []byte(gone), nil)
+		if o, err := ParseOrder(broken); !errors.Is(err, ErrNotOrderPage) {
+			t.Errorf("without %q: order %+v, err %v", gone, o, err)
+		}
 	}
 }
 
@@ -134,6 +174,34 @@ func TestClientPagesStopsAndKeepsCookies(t *testing.T) {
 	srv.SignedIn = false
 	if _, err := c.Payments(ctx, "kilian", "", func([]Payment, string) bool { return false }); !errors.Is(err, ErrSignIn) {
 		t.Errorf("signed out: err = %v", err)
+	}
+}
+
+// Only a redirect to the sign-in page means the sign-in expired; an order
+// page that lives elsewhere is followed there.
+func TestOrderPageRedirects(t *testing.T) {
+	const id = "114-0000001-0000001"
+	for _, tc := range []struct {
+		to     string
+		ok     bool
+		signIn bool
+	}{
+		{to: amazontest.GroceryPage + "?orderID=" + id, ok: true},
+		{to: "/ap/signin?openid.return_to=x", signIn: true},
+		{to: "/ap/cvf/request", signIn: true},
+		{to: "https://www.amazon.com/ap/signin", signIn: true},
+		{to: "/loop"},
+		{to: "https://example.com/elsewhere"},
+	} {
+		srv := amazontest.New(t)
+		srv.Moved = map[string]string{id: tc.to}
+		srv.Orders[id] = []byte("<html>groceries</html>")
+		c := NewClient(&Session{Cookies: []*http.Cookie{{Name: "session-token", Value: "good"}}}, srv.URL)
+		c.Gate.Wait = 0
+		page, err := c.OrderPage(context.Background(), id)
+		if (err == nil) != tc.ok || errors.Is(err, ErrSignIn) != tc.signIn {
+			t.Errorf("redirect to %s: %d bytes, err %v", tc.to, len(page), err)
+		}
 	}
 }
 

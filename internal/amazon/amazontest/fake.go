@@ -21,9 +21,12 @@ import (
 // of two, and order pages.
 type Server struct {
 	*httptest.Server
-	mu       sync.Mutex
-	Rows     []json.RawMessage
-	Orders   map[string][]byte // order ID -> page
+	mu     sync.Mutex
+	Rows   []json.RawMessage
+	Orders map[string][]byte // order ID -> page
+	// Moved sends an order's page elsewhere, as Amazon does for groceries:
+	// order ID -> where to.
+	Moved    map[string]string
 	SignedIn bool
 	Token    string // the session-token cookie value it accepts
 	Requests map[string]int
@@ -125,15 +128,27 @@ func (f *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"displayResponse": map[string]any{"transactionsList": rows, "lastEvaluatedKey": next}})
 	case "/gp/css/summary/print.html":
+		if to, ok := f.Moved[r.URL.Query().Get("orderID")]; ok {
+			http.Redirect(w, r, to, http.StatusFound)
+			return
+		}
 		if page, ok := f.Orders[r.URL.Query().Get("orderID")]; ok {
 			w.Write(page)
 			return
 		}
 		http.NotFound(w, r)
+	case GroceryPage:
+		w.Write(f.Orders[r.URL.Query().Get("orderID")])
+	case "/loop":
+		http.Redirect(w, r, "/loop", http.StatusFound)
 	default:
 		http.NotFound(w, r)
 	}
 }
+
+// GroceryPage is where Amazon keeps the printable page of a Whole Foods or
+// Amazon Fresh order.
+const GroceryPage = "/uff/your-account/order-details/printable/"
 
 // classicPage renders the older payments page from Rows[start:start+2].
 func (f *Server) classicPage(start int) []byte {
