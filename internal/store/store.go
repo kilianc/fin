@@ -131,7 +131,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	s, err := open(ctx, path)
+	// DuckDB 2 leaves an existing file's format alone, but creates new files
+	// DuckDB 1.5 cannot open. Create them in 1.5's format, so going back to a
+	// fin built with it stays possible.
+	s, err := open(ctx, path+"?storage_compatibility_version=v1.5.0")
 	if err != nil {
 		return nil, err
 	}
